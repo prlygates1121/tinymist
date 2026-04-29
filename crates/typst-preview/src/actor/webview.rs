@@ -43,13 +43,17 @@ pub struct WebviewActor<'a, C> {
 
     broadcast_sender: broadcast::Sender<WebviewActorRequest>,
     editor_sender: mpsc::UnboundedSender<EditorActorRequest>,
-    render_sender: broadcast::Sender<RenderActorRequest>,
+    render_sender: mpsc::UnboundedSender<RenderActorRequest>,
 }
 
 pub struct Channels {
     pub svg: (
         mpsc::UnboundedSender<Vec<u8>>,
         mpsc::UnboundedReceiver<Vec<u8>>,
+    ),
+    pub render: (
+        mpsc::UnboundedSender<RenderActorRequest>,
+        mpsc::UnboundedReceiver<RenderActorRequest>,
     ),
 }
 
@@ -61,6 +65,7 @@ where
     pub fn set_up_channels() -> Channels {
         Channels {
             svg: mpsc::unbounded_channel(),
+            render: mpsc::unbounded_channel(),
         }
     }
     pub fn new(
@@ -69,7 +74,7 @@ where
         broadcast_sender: broadcast::Sender<WebviewActorRequest>,
         mailbox: broadcast::Receiver<WebviewActorRequest>,
         editor_sender: mpsc::UnboundedSender<EditorActorRequest>,
-        render_sender: broadcast::Sender<RenderActorRequest>,
+        render_sender: mpsc::UnboundedSender<RenderActorRequest>,
     ) -> Self {
         Self {
             webview_websocket_conn: websocket_conn,

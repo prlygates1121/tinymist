@@ -119,6 +119,7 @@ pub struct Previewer {
     data_plane_handle: Option<tokio::task::JoinHandle<()>>,
     data_plane_resources: Option<(DataPlane, Option<mpsc::Sender<()>>, mpsc::Receiver<()>)>,
     control_plane_handle: tokio::task::JoinHandle<()>,
+    outline_render_handle: tokio::task::JoinHandle<()>,
 }
 
 impl Previewer {
@@ -134,7 +135,11 @@ impl Previewer {
     /// Note: send stop request first.
     pub async fn join(mut self) {
         let data_plane_handle = self.data_plane_handle.take().expect("must bind data plane");
-        let _ = tokio::join!(data_plane_handle, self.control_plane_handle);
+        let _ = tokio::join!(
+            data_plane_handle,
+            self.control_plane_handle,
+            self.outline_render_handle
+        );
     }
 
     /// Listens streams that accepting data plane messages.
@@ -174,7 +179,7 @@ impl Previewer {
                     .await
                     .log_error("SendInvertColor");
                 }
-                let actor::webview::Channels { svg } =
+                let actor::webview::Channels { svg, render } =
                     actor::webview::WebviewActor::<'_, C>::set_up_channels();
                 let webview_actor = actor::webview::WebviewActor::new(
                     conn,
@@ -182,7 +187,7 @@ impl Previewer {
                     h.webview_tx.clone(),
                     h.webview_tx.subscribe(),
                     h.editor_tx.clone(),
-                    h.renderer_tx.clone(),
+                    render.0,
                 );
                 let render_actor = actor::render::RenderActor::new(
                     h.renderer_tx.subscribe(),
@@ -190,15 +195,9 @@ impl Previewer {
                     h.editor_tx.clone(),
                     svg.0,
                     h.webview_tx,
+                    render.1,
                 );
                 tokio::spawn(render_actor.run());
-                let outline_render_actor = actor::render::OutlineRenderActor::new(
-                    h.renderer_tx.subscribe(),
-                    h.doc_sender.clone(),
-                    h.editor_tx.clone(),
-                    h.span_interner,
-                );
-                tokio::spawn(outline_render_actor.run());
 
                 struct FinallySend(mpsc::UnboundedSender<()>);
                 impl Drop for FinallySend {
@@ -319,9 +318,17 @@ impl PreviewBuilder {
         let control_plane_handle = tokio::spawn(editor_actor.run());
         log::info!("Previewer: editor actor spawned");
 
+        let outline_render_actor = actor::render::OutlineRenderActor::new(
+            renderer_mailbox.0.subscribe(),
+            doc_sender.clone(),
+            editor_tx.clone(),
+            span_interner,
+        );
+        let outline_render_handle = tokio::spawn(outline_render_actor.run());
+        log::info!("Previewer: outline render actor spawned");
+
         // Delayed data plane binding
         let data_plane = DataPlane {
-            span_interner: span_interner.clone(),
             webview_tx: webview_tx.clone(),
             editor_tx: editor_tx.clone(),
             invert_colors: config.invert_colors,
@@ -334,6 +341,7 @@ impl PreviewBuilder {
             control_plane_handle,
             data_plane_handle: None,
             data_plane_resources: Some((data_plane, shutdown_tx, shutdown_data_plane_rx)),
+            outline_render_handle,
             stop: Some(Box::new(move || {
                 Box::pin(async move {
                     let _ = shutdown_data_plane_tx.send(()).await;
@@ -524,7 +532,6 @@ impl CompileWatcher {
 
 #[derive(Clone)]
 struct DataPlane {
-    span_interner: SpanInterner,
     webview_tx: broadcast::Sender<WebviewActorRequest>,
     editor_tx: mpsc::UnboundedSender<EditorActorRequest>,
     enable_partial_rendering: bool,

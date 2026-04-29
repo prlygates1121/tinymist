@@ -43,6 +43,7 @@ impl RenderActorRequest {
 
 pub struct RenderActor {
     mailbox: broadcast::Receiver<RenderActorRequest>,
+    webview_mailbox: mpsc::UnboundedReceiver<RenderActorRequest>,
     view: Arc<parking_lot::RwLock<Option<Arc<dyn CompileView>>>>,
     renderer: IncrSvgDocServer,
     editor_conn_sender: mpsc::UnboundedSender<EditorActorRequest>,
@@ -57,9 +58,11 @@ impl RenderActor {
         editor_conn_sender: mpsc::UnboundedSender<EditorActorRequest>,
         svg_sender: mpsc::UnboundedSender<Vec<u8>>,
         webview_sender: broadcast::Sender<WebviewActorRequest>,
+        webview_mailbox: mpsc::UnboundedReceiver<RenderActorRequest>,
     ) -> Self {
         let mut res = Self {
             mailbox,
+            webview_mailbox,
             view,
             renderer: IncrSvgDocServer::default(),
             editor_conn_sender,
@@ -126,20 +129,34 @@ impl RenderActor {
         loop {
             let mut has_full_render = false;
             log::debug!("RenderActor: waiting for message");
-            match self.mailbox.recv().await {
-                Ok(msg) => {
+            tokio::select! {
+                msg = self.mailbox.recv() => {
+                    match msg {
+                        Ok(msg) => {
+                            has_full_render |= self.process_message(msg).await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            log::info!("RenderActor: no more messages");
+                            break;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            log::info!("RenderActor: lagged message. Some events are dropped");
+                        }
+                    }
+                }
+                msg = self.webview_mailbox.recv() => {
+                    let Some(msg) = msg else {
+                        log::info!("RenderActor: webview mailbox closed");
+                        break;
+                    };
                     has_full_render |= self.process_message(msg).await;
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    log::info!("RenderActor: no more messages");
-                    break;
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    log::info!("RenderActor: lagged message. Some events are dropped");
                 }
             }
             // read the queue to empty
             while let Ok(msg) = self.mailbox.try_recv() {
+                has_full_render |= self.process_message(msg).await;
+            }
+            while let Ok(msg) = self.webview_mailbox.try_recv() {
                 has_full_render |= self.process_message(msg).await;
             }
             // if a full render is requested, we render the latest document
